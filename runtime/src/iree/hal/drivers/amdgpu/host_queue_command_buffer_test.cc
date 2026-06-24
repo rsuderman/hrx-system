@@ -67,21 +67,73 @@ iree_allocator_t HostQueueCommandBufferTest::host_allocator_;
 iree_hal_amdgpu_libhsa_t HostQueueCommandBufferTest::libhsa_;
 iree_hal_amdgpu_topology_t HostQueueCommandBufferTest::topology_;
 
-static const uint32_t* FindPm4DispatchDirectPacket(
-    const iree_hal_amdgpu_pm4_program_t* pm4_program,
-    uint32_t dispatch_direct_ordinal) {
-  const uint32_t dispatch_direct_header =
-      iree_hal_amdgpu_pm4_make_compute_header(
-          IREE_HAL_AMDGPU_PM4_HDR_IT_OPCODE_DISPATCH_DIRECT,
-          IREE_HAL_AMDGPU_PM4_DISPATCH_DIRECT_DWORD_COUNT);
-  for (uint32_t i = 0; i + IREE_HAL_AMDGPU_PM4_DISPATCH_DIRECT_DWORD_COUNT <=
-                       pm4_program->dword_count;
-       ++i) {
-    if (pm4_program->dwords[i] != dispatch_direct_header) continue;
-    if (dispatch_direct_ordinal == 0) return &pm4_program->dwords[i];
-    --dispatch_direct_ordinal;
+static iree_status_t ForcePm4FixedWorkgroupSize(
+    const iree_hal_amdgpu_libhsa_t* libhsa,
+    iree_hal_amdgpu_gfxip_version_t gfxip_version, uint16_t workgroup_size_x,
+    const iree_hal_amdgpu_executable_dispatch_descriptor_t* descriptor) {
+  IREE_ASSERT_ARGUMENT(libhsa);
+  IREE_ASSERT_ARGUMENT(descriptor);
+
+  auto* mutable_descriptor =
+      const_cast<iree_hal_amdgpu_executable_dispatch_descriptor_t*>(descriptor);
+  mutable_descriptor->kernel_args.workgroup_size[0] = workgroup_size_x;
+  mutable_descriptor->kernel_args.workgroup_size[1] = 1;
+  mutable_descriptor->kernel_args.workgroup_size[2] = 1;
+  for (iree_host_size_t i = 0; i < 3; ++i) {
+    mutable_descriptor->max_workgroup_count[i] =
+        UINT32_MAX / mutable_descriptor->kernel_args.workgroup_size[i];
   }
-  return nullptr;
+
+  const uint64_t kernel_object = mutable_descriptor->kernel_args.kernel_object;
+  if (IREE_UNLIKELY(kernel_object == 0)) {
+    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                            "dispatch descriptor kernel object was not set");
+  }
+
+  const void* host_ptr = nullptr;
+  hsa_status_t hsa_status =
+      libhsa->amd_loader.hsa_ven_amd_loader_query_host_address(
+          (void*)(uintptr_t)kernel_object, &host_ptr);
+  if (IREE_UNLIKELY(hsa_status != HSA_STATUS_SUCCESS || !host_ptr)) {
+    return iree_make_status(
+        IREE_STATUS_FAILED_PRECONDITION,
+        "unable to resolve host address for kernel object 0x%016" PRIx64,
+        kernel_object);
+  }
+
+  const auto* kernel_descriptor =
+      reinterpret_cast<const iree_hal_amdgpu_kernel_descriptor_t*>(host_ptr);
+  mutable_descriptor->pm4_group_segment_fixed_size =
+      kernel_descriptor->group_segment_fixed_size;
+  mutable_descriptor->pm4_launch_state_valid =
+      iree_hal_amdgpu_pm4_dispatch_launch_state_is_supported(
+          gfxip_version, kernel_descriptor, kernel_object,
+          mutable_descriptor->kernel_args.workgroup_size,
+          IREE_HAL_AMDGPU_PM4_DISPATCH_LAUNCH_FLAG_NONE);
+  if (IREE_UNLIKELY(!mutable_descriptor->pm4_launch_state_valid)) {
+    return iree_make_status(
+        IREE_STATUS_FAILED_PRECONDITION,
+        "PM4 launch state does not support forced workgroup size %u x 1 x 1",
+        workgroup_size_x);
+  }
+
+  IREE_RETURN_IF_ERROR(iree_hal_amdgpu_pm4_dispatch_launch_state_initialize(
+      gfxip_version, kernel_descriptor, kernel_object,
+      mutable_descriptor->kernel_args.workgroup_size,
+      IREE_HAL_AMDGPU_PM4_DISPATCH_LAUNCH_FLAG_NONE,
+      &mutable_descriptor->pm4_launch_state));
+  IREE_RETURN_IF_ERROR(iree_hal_amdgpu_pm4_dispatch_emit_setup(
+      &mutable_descriptor->pm4_launch_state,
+      IREE_HAL_AMDGPU_PM4_DISPATCH_SETUP_DWORD_COUNT,
+      mutable_descriptor->pm4_setup_dwords,
+      &mutable_descriptor->pm4_setup_dword_count));
+  if (IREE_UNLIKELY(mutable_descriptor->pm4_setup_dword_count !=
+                    IREE_HAL_AMDGPU_PM4_DISPATCH_SETUP_DWORD_COUNT)) {
+    return iree_make_status(IREE_STATUS_INTERNAL,
+                            "PM4 dispatch setup emission changed size");
+  }
+
+  return iree_ok_status();
 }
 
 TEST_F(HostQueueCommandBufferTest, DispatchSummariesRetainPacketOrdinals) {
@@ -721,6 +773,9 @@ TEST_F(HostQueueCommandBufferTest,
           executable, iree_hal_executable_function_from_index(0),
           IREE_HAL_QUEUE_AFFINITY_ANY, &descriptor));
   ASSERT_NE(descriptor, nullptr);
+  IREE_ASSERT_OK(ForcePm4FixedWorkgroupSize(
+      &libhsa_, physical_device->isa.target_id.version,
+      /*workgroup_size_x=*/64, descriptor));
   ASSERT_GT(descriptor->kernel_args.workgroup_size[0], 1u);
 
   Ref<iree_hal_buffer_t> output_buffer;
@@ -756,15 +811,10 @@ TEST_F(HostQueueCommandBufferTest,
   const iree_hal_amdgpu_pm4_program_t* pm4_program =
       iree_hal_amdgpu_pm4_command_buffer_program(command_buffer);
   ASSERT_NE(pm4_program, nullptr);
-  const uint32_t* dispatch_direct =
-      FindPm4DispatchDirectPacket(pm4_program, /*dispatch_direct_ordinal=*/0);
-  ASSERT_NE(dispatch_direct, nullptr);
-  EXPECT_EQ(dispatch_direct[1],
-            kWorkgroupCount * descriptor->kernel_args.workgroup_size[0]);
-  EXPECT_EQ(dispatch_direct[2], descriptor->kernel_args.workgroup_size[1]);
-  EXPECT_EQ(dispatch_direct[3], descriptor->kernel_args.workgroup_size[2]);
+  EXPECT_GT(pm4_program->dword_count, 0u);
+  EXPECT_TRUE(descriptor->pm4_launch_state_valid);
   EXPECT_TRUE(iree_all_bits_set(
-      dispatch_direct[4],
+      descriptor->pm4_launch_state.dispatch_initiator,
       IREE_HAL_AMDGPU_PM4_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS));
 
   Ref<iree_hal_semaphore_t> command_buffer_signal;

@@ -53,7 +53,7 @@ iree_hal_amdgpu_host_queue_require_profiling_event_memory_pool(
   if (queue->profiling.memory.event_memory_pool.handle) return iree_ok_status();
   return iree_make_status(
       IREE_STATUS_UNAVAILABLE,
-      "AMDGPU profiling requires host-readable device-visible event memory");
+      "AMDGPU profiling requires CPU-writable device-visible event memory");
 }
 
 void iree_hal_amdgpu_host_queue_publish_profile_host_writes(

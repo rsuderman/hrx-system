@@ -425,9 +425,10 @@ void iree_async_io_uring_unregister_relay(
   if (!relay) return;
   IREE_TRACE_ZONE_BEGIN(z0);
 
-  // PENDING_REARM and FAULTED relays have no in-flight kernel operation — the
-  // FUTEX_WAIT completed (triggering the re-arm attempt) and no new SQE was
-  // successfully submitted. There's nothing to cancel, so clean up immediately.
+  // PENDING_REARM and quiescent FAULTED relays have no in-flight kernel
+  // operation — the source CQE already arrived and no replacement SQE was
+  // successfully submitted. There's nothing to cancel, so clean up
+  // immediately.
   if (relay->platform.io_uring.state ==
           IREE_ASYNC_IO_URING_RELAY_STATE_PENDING_REARM ||
       relay->platform.io_uring.state ==
@@ -488,8 +489,11 @@ void iree_async_io_uring_handle_relay_cqe(
     int32_t result, uint32_t cqe_flags) {
   if (!relay) return;
 
-  bool is_zombie = (relay->platform.io_uring.state ==
-                    IREE_ASYNC_IO_URING_RELAY_STATE_ZOMBIE);
+  bool is_zombie =
+      relay->platform.io_uring.state ==
+          IREE_ASYNC_IO_URING_RELAY_STATE_ZOMBIE ||
+      relay->platform.io_uring.state ==
+          IREE_ASYNC_IO_URING_RELAY_STATE_FAULTED_ZOMBIE;
   bool has_more = (cqe_flags & IREE_IORING_CQE_F_MORE) != 0;
   bool is_persistent =
       iree_any_bit_set(relay->flags, IREE_ASYNC_RELAY_FLAG_PERSISTENT);
@@ -557,6 +561,18 @@ void iree_async_io_uring_handle_relay_cqe(
     }
   }
 
+  // Persistent relays keep their handle until the owner unregisters them.
+  // If a multishot poll faulted while still armed, transition into a zombie
+  // variant so we stop firing the sink but preserve the allocation until the
+  // kernel reports the final CQE.
+  if (relay->platform.io_uring.state ==
+          IREE_ASYNC_IO_URING_RELAY_STATE_FAULTED &&
+      is_persistent && has_more) {
+    relay->platform.io_uring.state =
+        IREE_ASYNC_IO_URING_RELAY_STATE_FAULTED_ZOMBIE;
+    is_zombie = true;
+  }
+
   // For zombie relays with multishot still active, attempt to stop the
   // kernel-side poll so the relay can be cleaned up. This handles the case
   // where unregister_relay couldn't submit POLL_REMOVE due to SQ pressure.
@@ -579,16 +595,15 @@ void iree_async_io_uring_handle_relay_cqe(
   }
 
   // Determine if this is the final CQE for this relay.
-  // Faulted relays always need cleanup regardless of has_more.
-  bool is_final = !has_more || relay->platform.io_uring.state ==
-                                   IREE_ASYNC_IO_URING_RELAY_STATE_FAULTED;
+  bool is_final = !has_more;
 
-  // For persistent relays with notification sources in futex mode,
-  // we need to re-submit the FUTEX_WAIT after each completion.
-  // Skip if zombie, faulted, or has_more (multishot still active).
+  // Persistent relays remain active until explicit unregister. If the kernel
+  // reports a final CQE (no MORE flag), re-submit source monitoring regardless
+  // of whether the source was futex-based or poll-based.
+  // Skip if zombie/faulted or has_more (multishot still active).
   if (relay->platform.io_uring.state ==
           IREE_ASYNC_IO_URING_RELAY_STATE_ACTIVE &&
-      is_persistent && is_final && is_futex_source) {
+      is_persistent && is_final) {
     // Try to get an SQE. Use direct check to avoid status allocation for
     // expected SQ backpressure.
     iree_io_uring_ring_sq_lock(&proactor->ring);
@@ -608,10 +623,13 @@ void iree_async_io_uring_handle_relay_cqe(
         // Transfer status ownership to fault handler.
         iree_async_io_uring_relay_fault(relay, status);
       } else {
-        // Re-armed: new FUTEX_WAIT is in-flight.
-        iree_atomic_fetch_add(
-            &relay->source.notification->platform.io_uring.futex_relay_count, 1,
-            iree_memory_order_release);
+        // Re-armed: a new source wait is in-flight.
+        if (is_futex_source) {
+          iree_atomic_fetch_add(
+              &relay->source.notification->platform.io_uring
+                   .futex_relay_count,
+              1, iree_memory_order_release);
+        }
       }
     }
     // Relay still alive unless faulted during submit.
@@ -622,9 +640,17 @@ void iree_async_io_uring_handle_relay_cqe(
   }
 
   // Clean up if this is the final CQE. One-shot relays clean up after first
-  // completion; persistent poll-based relays clean up when multishot ends.
+  // completion; persistent relays that fault stay allocated until the owner
+  // explicitly unregisters them.
   if (is_final) {
-    iree_async_io_uring_relay_cleanup(proactor, relay);
+    if (relay->platform.io_uring.state ==
+        IREE_ASYNC_IO_URING_RELAY_STATE_FAULTED_ZOMBIE) {
+      relay->platform.io_uring.state = IREE_ASYNC_IO_URING_RELAY_STATE_FAULTED;
+    } else if (!(is_persistent &&
+                 relay->platform.io_uring.state ==
+                     IREE_ASYNC_IO_URING_RELAY_STATE_FAULTED)) {
+      iree_async_io_uring_relay_cleanup(proactor, relay);
+    }
   }
 }
 

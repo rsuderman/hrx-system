@@ -43,6 +43,11 @@ typedef enum iree_async_io_uring_relay_state_e {
   // Relay failed to re-arm due to an unrecoverable error (syscall failure).
   // The error callback has been invoked. Relay should be unregistered.
   IREE_ASYNC_IO_URING_RELAY_STATE_FAULTED = 3,
+
+  // Relay faulted while a multishot poll was still armed. The sink is disabled
+  // and the relay waits for cancellation/final CQE before transitioning to the
+  // quiescent FAULTED state expected by unregister_relay.
+  IREE_ASYNC_IO_URING_RELAY_STATE_FAULTED_ZOMBIE = 4,
 } iree_async_io_uring_relay_state_t;
 
 //===----------------------------------------------------------------------===//

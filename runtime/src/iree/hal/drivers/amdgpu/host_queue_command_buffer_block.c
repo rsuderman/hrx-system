@@ -21,10 +21,19 @@
 #include "iree/hal/drivers/amdgpu/host_queue_profile.h"
 #include "iree/hal/drivers/amdgpu/host_queue_profile_events.h"
 #include "iree/hal/drivers/amdgpu/host_queue_timestamp.h"
+#include "iree/hal/drivers/amdgpu/logical_device.h"
+#include "iree/hal/drivers/amdgpu/physical_device.h"
 #include "iree/hal/drivers/amdgpu/profile_counters.h"
 #include "iree/hal/drivers/amdgpu/profile_traces.h"
 #include "iree/hal/drivers/amdgpu/util/aql_emitter.h"
+#include "iree/hal/drivers/amdgpu/util/signal_pool.h"
 #include "iree/hal/utils/resource_set.h"
+
+static void
+iree_hal_amdgpu_host_queue_set_command_buffer_final_payload_completion_signal(
+    iree_hal_amdgpu_host_queue_t* queue, uint64_t first_payload_packet_id,
+    uint32_t emitted_packet_count, const uint16_t* packet_headers,
+    hsa_signal_t completion_signal);
 
 static iree_status_t iree_hal_amdgpu_host_queue_ensure_command_buffer_scratch(
     iree_hal_amdgpu_host_queue_t* queue) {
@@ -372,6 +381,29 @@ static iree_hsa_packet_type_t iree_hal_amdgpu_host_queue_aql_packet_header_type(
           IREE_HSA_PACKET_HEADER_WIDTH_TYPE);
 }
 
+static bool iree_hal_amdgpu_host_queue_aql_packet_header_has_barrier(
+    uint16_t header) {
+  return iree_hal_amdgpu_host_queue_aql_packet_header_field(
+             header, IREE_HSA_PACKET_HEADER_BARRIER,
+             IREE_HSA_PACKET_HEADER_WIDTH_BARRIER) != 0;
+}
+
+static iree_hsa_fence_scope_t
+iree_hal_amdgpu_host_queue_aql_packet_header_acquire_scope(uint16_t header) {
+  return (iree_hsa_fence_scope_t)
+      iree_hal_amdgpu_host_queue_aql_packet_header_field(
+          header, IREE_HSA_PACKET_HEADER_SCACQUIRE_FENCE_SCOPE,
+          IREE_HSA_PACKET_HEADER_WIDTH_SCACQUIRE_FENCE_SCOPE);
+}
+
+static iree_hsa_fence_scope_t
+iree_hal_amdgpu_host_queue_aql_packet_header_release_scope(uint16_t header) {
+  return (iree_hsa_fence_scope_t)
+      iree_hal_amdgpu_host_queue_aql_packet_header_field(
+          header, IREE_HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE,
+          IREE_HSA_PACKET_HEADER_WIDTH_SCRELEASE_FENCE_SCOPE);
+}
+
 static iree_status_t iree_hal_amdgpu_host_queue_write_command_buffer_block(
     iree_hal_amdgpu_host_queue_t* queue,
     const iree_hal_amdgpu_wait_resolution_t* resolution,
@@ -382,6 +414,7 @@ static iree_status_t iree_hal_amdgpu_host_queue_write_command_buffer_block(
     const uint64_t* binding_ptrs, uint64_t first_payload_packet_id,
     uint32_t packet_index_base, iree_hal_amdgpu_kernarg_block_t* kernarg_blocks,
     uint16_t* packet_headers, uint16_t* packet_setups,
+    hsa_signal_t payload_completion_signal,
     iree_hal_amdgpu_profile_dispatch_event_reservation_t profile_events,
     uint32_t emitted_packet_count, uint32_t profile_counter_set_count,
     uint32_t profile_trace_packet_count,
@@ -449,6 +482,11 @@ static iree_status_t iree_hal_amdgpu_host_queue_write_command_buffer_block(
     iree_hal_amdgpu_aql_block_processor_result_t result;
     iree_status_t status =
         iree_hal_amdgpu_aql_block_processor_invoke(&processor, block, &result);
+    if (iree_status_is_ok(status)) {
+      iree_hal_amdgpu_host_queue_set_command_buffer_final_payload_completion_signal(
+          queue, first_payload_packet_id, emitted_packet_count, packet_headers,
+          payload_completion_signal);
+    }
     iree_hal_amdgpu_aql_block_processor_deinitialize(&processor);
     return status;
   }
@@ -533,6 +571,11 @@ static iree_status_t iree_hal_amdgpu_host_queue_write_command_buffer_block(
   iree_hal_amdgpu_aql_block_processor_profile_result_t result;
   iree_status_t status =
       iree_hal_amdgpu_aql_block_processor_profile_invoke(&processor, &result);
+  if (iree_status_is_ok(status)) {
+    iree_hal_amdgpu_host_queue_set_command_buffer_final_payload_completion_signal(
+        queue, first_payload_packet_id, emitted_packet_count, packet_headers,
+        payload_completion_signal);
+  }
   iree_hal_amdgpu_aql_block_processor_profile_deinitialize(&processor);
   return status;
 }
@@ -624,26 +667,149 @@ static uint32_t iree_hal_amdgpu_host_queue_harvest_barrier_packet_count(
       dispatch_event_count, IREE_HAL_AMDGPU_HARVEST_BARRIER_SIGNAL_CAPACITY);
 }
 
+typedef struct
+    iree_hal_amdgpu_host_queue_command_buffer_completion_signal_state_t {
+  iree_allocator_t host_allocator;
+  iree_hal_amdgpu_host_signal_pool_t* signal_pool;
+  hsa_signal_t signal;
+  iree_hal_amdgpu_reclaim_action_t downstream_action;
+} iree_hal_amdgpu_host_queue_command_buffer_completion_signal_state_t;
+
+static void
+iree_hal_amdgpu_host_queue_destroy_command_buffer_completion_signal_state(
+    iree_hal_amdgpu_host_queue_command_buffer_completion_signal_state_t*
+        state) {
+  if (!state) return;
+  iree_hal_amdgpu_host_signal_pool_release(state->signal_pool, state->signal);
+  iree_allocator_free(state->host_allocator, state);
+}
+
+static void
+iree_hal_amdgpu_host_queue_release_command_buffer_completion_signal(
+    iree_hal_amdgpu_reclaim_entry_t* entry, void* user_data,
+    const iree_status_t status) {
+  iree_hal_amdgpu_host_queue_command_buffer_completion_signal_state_t* state =
+      (iree_hal_amdgpu_host_queue_command_buffer_completion_signal_state_t*)
+          user_data;
+  if (state->downstream_action.fn) {
+    state->downstream_action.fn(entry, state->downstream_action.user_data,
+                                status);
+  }
+  iree_hal_amdgpu_host_queue_destroy_command_buffer_completion_signal_state(
+      state);
+}
+
+static iree_status_t
+iree_hal_amdgpu_host_queue_prepare_command_buffer_completion_signal(
+    iree_hal_amdgpu_host_queue_t* queue,
+    iree_hal_amdgpu_reclaim_action_t downstream_action,
+    iree_hal_amdgpu_host_queue_command_buffer_completion_signal_state_t**
+        out_state,
+    hsa_signal_t* out_signal,
+    iree_hal_amdgpu_reclaim_action_t* out_pre_signal_action) {
+  *out_state = NULL;
+  *out_signal = iree_hsa_signal_null();
+  *out_pre_signal_action = downstream_action;
+
+  iree_hal_amdgpu_logical_device_t* logical_device =
+      (iree_hal_amdgpu_logical_device_t*)queue->logical_device;
+  if (IREE_UNLIKELY(queue->device_ordinal >=
+                    logical_device->physical_device_count)) {
+    return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                            "host queue physical device ordinal exceeds "
+                            "logical device backing count");
+  }
+  iree_hal_amdgpu_physical_device_t* physical_device =
+      logical_device->physical_devices[queue->device_ordinal];
+
+  iree_hal_amdgpu_host_queue_command_buffer_completion_signal_state_t* state =
+      NULL;
+  IREE_RETURN_IF_ERROR(iree_allocator_malloc(
+      queue->host_allocator, sizeof(*state), (void**)&state));
+  memset(state, 0, sizeof(*state));
+  state->host_allocator = queue->host_allocator;
+  state->signal_pool = &physical_device->host_signal_pool;
+  state->downstream_action = downstream_action;
+  iree_status_t status = iree_hal_amdgpu_host_signal_pool_acquire(
+      state->signal_pool, /*initial_value=*/1, &state->signal);
+  if (!iree_status_is_ok(status)) {
+    iree_allocator_free(queue->host_allocator, state);
+    return status;
+  }
+
+  *out_state = state;
+  *out_signal = state->signal;
+  *out_pre_signal_action = (iree_hal_amdgpu_reclaim_action_t){
+      .fn = iree_hal_amdgpu_host_queue_release_command_buffer_completion_signal,
+      .user_data = state,
+  };
+  return iree_ok_status();
+}
+
+static void
+iree_hal_amdgpu_host_queue_set_command_buffer_final_payload_completion_signal(
+    iree_hal_amdgpu_host_queue_t* queue, uint64_t first_payload_packet_id,
+    uint32_t emitted_packet_count, const uint16_t* packet_headers,
+    hsa_signal_t completion_signal) {
+  if (iree_hsa_signal_is_null(completion_signal)) return;
+  for (uint32_t i = emitted_packet_count; i > 0; --i) {
+    const uint16_t header = packet_headers[i - 1];
+    if (iree_hal_amdgpu_host_queue_aql_packet_header_type(header) ==
+        IREE_HSA_PACKET_TYPE_INVALID) {
+      continue;
+    }
+    IREE_ASSERT(iree_hal_amdgpu_host_queue_aql_packet_header_type(header) ==
+                    IREE_HSA_PACKET_TYPE_KERNEL_DISPATCH,
+                "command-buffer payload packets must be kernel dispatches");
+    iree_hal_amdgpu_aql_packet_t* packet =
+        iree_hal_amdgpu_aql_ring_packet(&queue->aql_ring,
+                                        first_payload_packet_id + i - 1);
+    packet->dispatch.completion_signal = completion_signal;
+    return;
+  }
+  IREE_ASSERT(false,
+              "command-buffer completion signal requires a payload packet");
+}
+
 // Publishes the non-profiling terminal barrier packet for a replayed
-// command-buffer block. Payload packets keep their recorded final-payload
-// barriers, but queue completion is signaled from this trailing packet so
-// software observes block completion only after the CP reaches the end of the
-// replay span.
+// command-buffer block. When |payload_completion_signal| is present the packet
+// waits for the final payload kernel to complete before signaling queue/user
+// completion; otherwise it degrades to a simple trailing no-op for metadata-only
+// submissions.
 static void iree_hal_amdgpu_host_queue_commit_command_buffer_completion_packet(
     iree_hal_amdgpu_host_queue_t* queue,
-    const iree_hal_amdgpu_wait_resolution_t* resolution,
-    const iree_hal_semaphore_list_t signal_semaphore_list, uint64_t packet_id,
-    uint32_t packet_index) {
+    const iree_hal_semaphore_list_t signal_semaphore_list,
+    uint16_t final_payload_header, hsa_signal_t payload_completion_signal,
+    uint64_t packet_id) {
   iree_hal_amdgpu_aql_packet_t* packet =
       iree_hal_amdgpu_aql_ring_packet(&queue->aql_ring, packet_id);
-  const uint16_t header = iree_hal_amdgpu_aql_emit_nop(
-      &packet->barrier_and,
-      iree_hal_amdgpu_host_queue_command_buffer_packet_control(
-          queue, resolution, signal_semaphore_list, packet_index,
-          IREE_HSA_FENCE_SCOPE_NONE,
-          IREE_HAL_AMDGPU_HOST_QUEUE_COMMAND_BUFFER_PACKET_FLAG_FINAL),
-      iree_hal_amdgpu_notification_ring_epoch_signal(
-          &queue->notification_ring));
+  const iree_hsa_fence_scope_t release_scope =
+      iree_hal_amdgpu_host_queue_max_fence_scope(
+          iree_hal_amdgpu_host_queue_aql_packet_header_release_scope(
+              final_payload_header),
+          iree_hal_amdgpu_host_queue_signal_list_release_scope(
+              queue, signal_semaphore_list));
+  uint16_t header = 0;
+  if (!iree_hsa_signal_is_null(payload_completion_signal)) {
+    header = iree_hal_amdgpu_aql_emit_barrier_and(
+        &packet->barrier_and, &payload_completion_signal, /*dep_count=*/1,
+        iree_hal_amdgpu_aql_packet_control_barrier(
+            IREE_HSA_FENCE_SCOPE_SYSTEM, release_scope),
+        iree_hal_amdgpu_notification_ring_epoch_signal(
+            &queue->notification_ring));
+  } else {
+    const iree_hal_amdgpu_aql_packet_control_t packet_control =
+        iree_hal_amdgpu_aql_packet_control(
+            iree_hal_amdgpu_host_queue_aql_packet_header_has_barrier(
+                final_payload_header),
+            iree_hal_amdgpu_host_queue_aql_packet_header_acquire_scope(
+                final_payload_header),
+            release_scope);
+    header = iree_hal_amdgpu_aql_emit_nop(
+        &packet->barrier_and, packet_control,
+        iree_hal_amdgpu_notification_ring_epoch_signal(
+            &queue->notification_ring));
+  }
   iree_hal_amdgpu_aql_ring_commit(packet, header, /*setup=*/0);
 }
 
@@ -652,6 +818,7 @@ static uint64_t iree_hal_amdgpu_host_queue_finish_command_buffer_block(
     const iree_hal_amdgpu_wait_resolution_t* resolution,
     const iree_hal_semaphore_list_t signal_semaphore_list,
     uint32_t emitted_packet_count,
+    hsa_signal_t payload_completion_signal,
     iree_hal_resource_set_t** inout_binding_resource_set,
     iree_hal_amdgpu_reclaim_action_t pre_signal_action,
     iree_hal_resource_t* const* operation_resources,
@@ -782,15 +949,22 @@ static uint64_t iree_hal_amdgpu_host_queue_finish_command_buffer_block(
   if (iree_any_bit_set(
           profile->flags,
           IREE_HAL_AMDGPU_HOST_QUEUE_COMMAND_BUFFER_PROFILE_SUBMISSION_FLAG_TRAILING_COMPLETION_PACKET)) {
+    uint16_t final_payload_header = 0;
+    for (uint32_t i = emitted_packet_count; i > 0; --i) {
+      if (iree_hal_amdgpu_host_queue_aql_packet_header_type(packet_headers[i - 1]) !=
+          IREE_HSA_PACKET_TYPE_INVALID) {
+        final_payload_header = packet_headers[i - 1];
+        break;
+      }
+    }
+    IREE_ASSERT(final_payload_header != 0,
+                "trailing completion packet requires a committed payload packet");
     const uint64_t completion_packet_id = first_payload_packet_id +
                                           emitted_packet_count +
                                           profile_harvest_packet_count;
-    const uint32_t completion_packet_index =
-        profile_queue_device_prefix_packet_count + emitted_packet_count +
-        profile_harvest_packet_count;
     iree_hal_amdgpu_host_queue_commit_command_buffer_completion_packet(
-        queue, resolution, signal_semaphore_list, completion_packet_id,
-        completion_packet_index);
+        queue, signal_semaphore_list, final_payload_header,
+        payload_completion_signal, completion_packet_id);
   }
   if (queue_device_event) {
     const uint64_t end_packet_id = first_payload_packet_id +
@@ -847,6 +1021,11 @@ iree_status_t iree_hal_amdgpu_host_queue_submit_command_buffer_block(
   bool submission_begun = false;
   bool submitted = false;
   iree_status_t status = iree_ok_status();
+  iree_hal_amdgpu_host_queue_command_buffer_completion_signal_state_t*
+      completion_signal_state = NULL;
+  hsa_signal_t payload_completion_signal = iree_hsa_signal_null();
+  iree_hal_amdgpu_reclaim_action_t effective_pre_signal_action =
+      pre_signal_action;
   if (command_buffer_id != 0 && queue->profiling.dispatch_profiling_enabled) {
     status =
         iree_hal_amdgpu_host_queue_select_command_buffer_profile_dispatches(
@@ -1139,6 +1318,16 @@ iree_status_t iree_hal_amdgpu_host_queue_submit_command_buffer_block(
     }
     uint16_t* packet_headers = NULL;
     uint16_t* packet_setups = NULL;
+    if (iree_status_is_ok(status) &&
+        iree_any_bit_set(
+            profile_submission_flags,
+            IREE_HAL_AMDGPU_HOST_QUEUE_COMMAND_BUFFER_PROFILE_SUBMISSION_FLAG_TRAILING_COMPLETION_PACKET) &&
+        block->aql_packet_count != 0) {
+      status =
+          iree_hal_amdgpu_host_queue_prepare_command_buffer_completion_signal(
+              queue, pre_signal_action, &completion_signal_state,
+              &payload_completion_signal, &effective_pre_signal_action);
+    }
     if (iree_status_is_ok(status)) {
       status =
           iree_hal_amdgpu_host_queue_prepare_command_buffer_packet_metadata(
@@ -1165,10 +1354,10 @@ iree_status_t iree_hal_amdgpu_host_queue_submit_command_buffer_block(
               tsan_assignment_packet_count,
           recorded_kernarg_blocks,
           packet_headers + tsan_assignment_packet_count,
-          packet_setups + tsan_assignment_packet_count, profile_events,
-          recorded_packet_count, profile_counter_set_count,
-          profile_trace_packet_count, profile_harvest_sources,
-          profile_dispatches);
+          packet_setups + tsan_assignment_packet_count,
+          payload_completion_signal, profile_events, recorded_packet_count,
+          profile_counter_set_count, profile_trace_packet_count,
+          profile_harvest_sources, profile_dispatches);
     }
     if (iree_status_is_ok(status)) {
       iree_hal_amdgpu_host_queue_command_buffer_profile_submission_t
@@ -1194,9 +1383,11 @@ iree_status_t iree_hal_amdgpu_host_queue_submit_command_buffer_block(
           };
       iree_hal_amdgpu_host_queue_finish_command_buffer_block(
           queue, resolution, signal_semaphore_list, emitted_packet_count,
-          inout_binding_resource_set, pre_signal_action, operation_resources,
+          payload_completion_signal, inout_binding_resource_set,
+          effective_pre_signal_action, operation_resources,
           operation_resource_count, submission_flags, &submission,
           packet_headers, packet_setups, &profile_submission);
+      completion_signal_state = NULL;
       iree_hal_amdgpu_host_queue_record_profile_queue_event(
           queue, resolution, signal_semaphore_list,
           &profile_submission.queue_event_info);
@@ -1208,6 +1399,8 @@ iree_status_t iree_hal_amdgpu_host_queue_submit_command_buffer_block(
     if (submission_begun) {
       iree_hal_amdgpu_host_queue_fail_kernel_submission(queue, &submission);
     }
+    iree_hal_amdgpu_host_queue_destroy_command_buffer_completion_signal_state(
+        completion_signal_state);
     iree_hal_amdgpu_host_queue_cancel_profile_dispatch_events(queue,
                                                               profile_events);
     iree_hal_amdgpu_host_queue_cancel_profile_queue_device_events(
