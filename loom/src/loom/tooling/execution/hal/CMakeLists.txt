@@ -77,6 +77,7 @@ loom_cc_library(
     ::runtime
     iree::base
     iree::hal
+    iree::tooling::buffer_view_matchers
     iree::tooling::value_io
     loom::target::launch
     loom::target::types

@@ -968,6 +968,7 @@ iree_status_t loom_run_hal_testbench_actual_invoke(
   loom_run_hal_iteration_t iteration = {0};
   status = loom_run_hal_invocation_plan_prepare_from_lists(
       &invocation_options, &bindings, /*expected_bindings=*/NULL,
+      /*expected_binding_tolerances=*/NULL,
       /*max_output_element_count=*/0, provider->context->host_allocator, &plan);
   loom_run_hal_binding_list_deinitialize(&bindings);
   if (iree_status_is_ok(status)) {
@@ -1150,6 +1151,7 @@ iree_status_t loom_run_hal_testbench_prepare_invocation_plan_for_sample(
   if (iree_status_is_ok(status)) {
     status = loom_run_hal_invocation_plan_prepare_from_lists(
         &invocation_options, &bindings, /*expected_bindings=*/NULL,
+        /*expected_binding_tolerances=*/NULL,
         /*max_output_element_count=*/0, allocator, out_plan);
   }
   loom_run_hal_binding_list_deinitialize(&bindings);

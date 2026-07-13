@@ -89,6 +89,11 @@ typedef struct iree_run_loom_hal_flag_state_t {
       expected_binding_specs[LOOM_RUN_ONE_SHOT_HAL_MAX_BINDING_COUNT];
   // Number of populated entries in |expected_binding_specs|.
   iree_host_size_t expected_binding_count;
+  // Expected binding tolerances in HAL binding ordinal order.
+  loom_run_one_shot_binding_tolerance_t
+      expected_binding_tolerances[LOOM_RUN_ONE_SHOT_HAL_MAX_BINDING_COUNT];
+  // Number of populated entries in |expected_binding_tolerances|.
+  iree_host_size_t expected_binding_tolerance_count;
 } iree_run_loom_hal_flag_state_t;
 
 static iree_run_loom_hal_flag_state_t iree_run_loom_hal_flags = {0};
@@ -208,6 +213,64 @@ IREE_FLAG_CALLBACK_NAMED(
     "Appends an expected HAL binding after dispatch. When present, one "
     "expected binding must be provided for every binding.");
 
+static iree_status_t iree_run_loom_parse_expected_kernel_buffer_tolerance_flag(
+    iree_string_view_t flag_name, void* storage, iree_string_view_t value) {
+  (void)flag_name;
+  (void)storage;
+  if (iree_run_loom_hal_flags.expected_binding_tolerance_count >=
+      LOOM_RUN_ONE_SHOT_HAL_MAX_BINDING_COUNT) {
+    return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                            "too many expected HAL binding tolerances; "
+                            "maximum is %d",
+                            LOOM_RUN_ONE_SHOT_HAL_MAX_BINDING_COUNT);
+  }
+  iree_string_view_t remaining = value;
+  iree_string_view_t atol_text;
+  iree_string_view_split(remaining, ',', &atol_text, &remaining);
+  iree_string_view_t rtol_text = remaining;
+  double atol = 0.0;
+  double rtol = 0.0;
+  if (!iree_string_view_atod(atol_text, &atol) ||
+      !iree_string_view_atod(rtol_text, &rtol)) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "invalid --expected-kernel-buffer-tolerance='%.*s'; expected "
+        "`atol,rtol`",
+        (int)value.size, value.data);
+  }
+  const iree_host_size_t index =
+      iree_run_loom_hal_flags.expected_binding_tolerance_count++;
+  iree_run_loom_hal_flags.expected_binding_tolerances[index] =
+      (loom_run_one_shot_binding_tolerance_t){
+          .atol = atol,
+          .rtol = rtol,
+      };
+  return iree_ok_status();
+}
+
+static void iree_run_loom_print_expected_kernel_buffer_tolerance_flag(
+    iree_string_view_t flag_name, void* storage, FILE* file) {
+  (void)storage;
+  if (iree_run_loom_hal_flags.expected_binding_tolerance_count == 0) {
+    fprintf(file, "# --%.*s=0,0\n", (int)flag_name.size, flag_name.data);
+    return;
+  }
+  for (iree_host_size_t i = 0;
+       i < iree_run_loom_hal_flags.expected_binding_tolerance_count; ++i) {
+    const loom_run_one_shot_binding_tolerance_t tolerance =
+        iree_run_loom_hal_flags.expected_binding_tolerances[i];
+    fprintf(file, "--%.*s=%.17g,%.17g\n", (int)flag_name.size, flag_name.data,
+            tolerance.atol, tolerance.rtol);
+  }
+}
+IREE_FLAG_CALLBACK_NAMED(
+    iree_run_loom_parse_expected_kernel_buffer_tolerance_flag,
+    iree_run_loom_print_expected_kernel_buffer_tolerance_flag, NULL,
+    expected_kernel_buffer_tolerance, "expected-kernel-buffer-tolerance",
+    "Appends an expected HAL binding comparison tolerance as `atol,rtol`. "
+    "When present, one tolerance must be provided for every expected HAL "
+    "binding. Non-float bindings still compare exactly.");
+
 static iree_status_t iree_run_loom_register_context(void* user_data,
                                                     loom_context_t* context) {
   const iree_run_loom_configuration_t* configuration =
@@ -318,6 +381,21 @@ static iree_status_t iree_run_loom_one_shot_options_initialize(
         .values = iree_run_loom_hal_flags.expected_binding_specs,
         .count = iree_run_loom_hal_flags.expected_binding_count,
     };
+    if (iree_run_loom_hal_flags.expected_binding_tolerance_count != 0 &&
+        iree_run_loom_hal_flags.expected_binding_tolerance_count !=
+            iree_run_loom_hal_flags.expected_binding_count) {
+      return iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT,
+          "expected HAL binding tolerance count %" PRIhsz
+          " must match expected binding count %" PRIhsz,
+          iree_run_loom_hal_flags.expected_binding_tolerance_count,
+          iree_run_loom_hal_flags.expected_binding_count);
+    }
+    out_options->hal_expected_binding_tolerances =
+        (loom_run_one_shot_binding_tolerances_t){
+            .values = iree_run_loom_hal_flags.expected_binding_tolerances,
+            .count = iree_run_loom_hal_flags.expected_binding_tolerance_count,
+        };
     out_options->hal_target_artifact_output_path = target_artifact_output_path;
     out_options->hal_executable_output_path = hal_executable_output_path;
     out_options->hal_emit_only = FLAG_emit_only;

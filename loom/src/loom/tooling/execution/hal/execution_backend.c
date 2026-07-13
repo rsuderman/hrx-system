@@ -177,10 +177,39 @@ iree_status_t loom_run_hal_execution_backend_run_one_shot(
           .values = request->options->hal_expected_bindings.values,
           .count = request->options->hal_expected_bindings.count,
       };
+      loom_run_hal_binding_tolerance_t
+          hal_tolerances[LOOM_RUN_HAL_MAX_BINDING_COUNT] = {0};
+      if (request->options->hal_expected_binding_tolerances.count >
+          IREE_ARRAYSIZE(hal_tolerances)) {
+        status = iree_make_status(
+            IREE_STATUS_OUT_OF_RANGE,
+            "expected HAL binding tolerance count %" PRIhsz
+            " exceeds maximum %" PRIhsz,
+            request->options->hal_expected_binding_tolerances.count,
+            IREE_ARRAYSIZE(hal_tolerances));
+      }
+      for (iree_host_size_t i = 0;
+           iree_status_is_ok(status) &&
+           i < request->options->hal_expected_binding_tolerances.count;
+           ++i) {
+        hal_tolerances[i] = (loom_run_hal_binding_tolerance_t){
+            .atol = request->options->hal_expected_binding_tolerances.values[i]
+                        .atol,
+            .rtol = request->options->hal_expected_binding_tolerances.values[i]
+                        .rtol,
+        };
+      }
+      invocation_request.expected_binding_tolerances =
+          (loom_run_hal_binding_tolerances_t){
+              .values = hal_tolerances,
+              .count = request->options->hal_expected_binding_tolerances.count,
+          };
       invocation_request.max_output_element_count =
           request->options->hal_max_output_element_count;
-      status = loom_run_hal_invocation_run(
-          &invocation_request, request->host_allocator, &invocation_result);
+      if (iree_status_is_ok(status)) {
+        status = loom_run_hal_invocation_run(
+            &invocation_request, request->host_allocator, &invocation_result);
+      }
     }
   }
   if (iree_status_is_ok(status) && candidate.compiled &&

@@ -46,6 +46,20 @@ typedef struct loom_run_hal_binding_specs_t {
   iree_host_size_t count;
 } loom_run_hal_binding_specs_t;
 
+typedef struct loom_run_hal_binding_tolerance_t {
+  // Absolute tolerance for approximate float comparisons.
+  double atol;
+  // Relative tolerance for approximate float comparisons.
+  double rtol;
+} loom_run_hal_binding_tolerance_t;
+
+typedef struct loom_run_hal_binding_tolerances_t {
+  // Optional expected binding tolerances in HAL binding ordinal order.
+  const loom_run_hal_binding_tolerance_t* values;
+  // Number of entries in |values|.
+  iree_host_size_t count;
+} loom_run_hal_binding_tolerances_t;
+
 typedef struct loom_run_hal_binding_list_t {
   // Host allocator used for |values|.
   iree_allocator_t host_allocator;
@@ -64,6 +78,11 @@ typedef struct loom_run_hal_invocation_plan_t {
   loom_run_hal_binding_list_t bindings;
   // Plan-owned optional expected buffer bindings compared after dispatch.
   loom_run_hal_binding_list_t expected_bindings;
+  // Optional expected binding tolerances in HAL binding ordinal order.
+  loom_run_hal_binding_tolerance_t
+      expected_binding_tolerances[LOOM_RUN_HAL_MAX_BINDING_COUNT];
+  // Number of populated entries in |expected_binding_tolerances|.
+  iree_host_size_t expected_binding_tolerance_count;
   // True when |expected_bindings| should be compared after dispatch.
   bool has_expected_bindings;
   // Plan-owned heap HAL allocator backing expected host binding buffers.
@@ -125,6 +144,8 @@ typedef struct loom_run_hal_invocation_request_t {
   loom_run_hal_binding_specs_t bindings;
   // Optional textual expected binding specs compared after dispatch.
   loom_run_hal_binding_specs_t expected_bindings;
+  // Optional expected binding tolerances in HAL binding ordinal order.
+  loom_run_hal_binding_tolerances_t expected_binding_tolerances;
   // Maximum number of output elements to format for human-readable output.
   iree_host_size_t max_output_element_count;
 } loom_run_hal_invocation_request_t;
@@ -300,6 +321,7 @@ iree_status_t loom_run_hal_invocation_plan_prepare_from_specs(
     const loom_run_hal_invocation_options_t* options,
     const loom_run_hal_binding_specs_t* bindings,
     const loom_run_hal_binding_specs_t* expected_bindings,
+    const loom_run_hal_binding_tolerances_t* expected_binding_tolerances,
     iree_host_size_t max_output_element_count, iree_allocator_t allocator,
     loom_run_hal_invocation_plan_t* out_plan);
 
@@ -309,6 +331,7 @@ iree_status_t loom_run_hal_invocation_plan_prepare_from_lists(
     const loom_run_hal_invocation_options_t* options,
     const loom_run_hal_binding_list_t* bindings,
     const loom_run_hal_binding_list_t* expected_bindings,
+    const loom_run_hal_binding_tolerances_t* expected_binding_tolerances,
     iree_host_size_t max_output_element_count, iree_allocator_t allocator,
     loom_run_hal_invocation_plan_t* out_plan);
 

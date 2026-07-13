@@ -96,6 +96,7 @@ static iree_status_t iree_benchmark_loom_prepare_hal_invocation_plan_for_sample(
   if (iree_status_is_ok(status)) {
     status = loom_run_hal_invocation_plan_prepare_from_lists(
         &invocation_options, &bindings, /*expected_bindings=*/NULL,
+        /*expected_binding_tolerances=*/NULL,
         /*max_output_element_count=*/0, allocator, out_plan);
   }
   loom_run_hal_binding_list_deinitialize(&bindings);
@@ -286,6 +287,7 @@ static iree_status_t iree_benchmark_loom_prepare_hal_sequence_plans_for_sample(
     if (iree_status_is_ok(status)) {
       status = loom_run_hal_invocation_plan_prepare_from_lists(
           &invocation_options, &bindings, /*expected_bindings=*/NULL,
+          /*expected_binding_tolerances=*/NULL,
           /*max_output_element_count=*/0, allocator, &out_plans[i]);
     }
     loom_run_hal_binding_list_deinitialize(&bindings);

@@ -242,6 +242,7 @@ TEST_F(HalInvocationTest, PreparePlanFromListsRetainsBindings) {
   loom_run_hal_invocation_plan_t plan = {};
   IREE_ASSERT_OK(loom_run_hal_invocation_plan_prepare_from_lists(
       &options, &bindings, /*expected_bindings=*/nullptr,
+      /*expected_binding_tolerances=*/nullptr,
       /*max_output_element_count=*/0, iree_allocator_system(), &plan));
   loom_run_hal_binding_list_deinitialize(&bindings);
   iree_hal_buffer_release(buffer);
@@ -313,6 +314,7 @@ TEST_F(HalInvocationTest, PreparePlanFromListsRejectsTooManyBindings) {
       loom_run_hal_invocation_plan_prepare_from_lists(
           &options, &bindings,
           /*expected_bindings=*/nullptr,
+          /*expected_binding_tolerances=*/nullptr,
           /*max_output_element_count=*/0, iree_allocator_system(), &plan));
 
   loom_run_hal_invocation_plan_deinitialize(&plan);

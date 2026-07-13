@@ -10,6 +10,7 @@
 
 #include "iree/hal/buffer_transfer.h"
 #include "iree/hal/buffer_view_util.h"
+#include "iree/tooling/buffer_view_matchers.h"
 #include "loom/target/launch.h"
 
 enum {
@@ -658,6 +659,7 @@ static bool loom_run_hal_buffer_view_metadata_equal(
 static iree_status_t loom_run_hal_compare_binding_bytes(
     iree_host_size_t binding_ordinal,
     const iree_tooling_buffer_binding_t* expected,
+    const loom_run_hal_binding_tolerance_t* tolerance,
     const iree_tooling_buffer_binding_t* actual, bool* inout_did_match,
     iree_string_builder_t* builder) {
   if (expected->byte_length != actual->byte_length) {
@@ -698,13 +700,58 @@ static iree_status_t loom_run_hal_compare_binding_bytes(
         &actual_mapping);
     actual_mapping_active = iree_status_is_ok(status);
   }
-  if (iree_status_is_ok(status) &&
-      memcmp(expected_mapping.contents.data, actual_mapping.contents.data,
-             expected->byte_length) != 0) {
-    *inout_did_match = false;
-    status = iree_string_builder_append_format(
-        builder, "[FAILED] binding[%" PRIhsz "]: contents differ.\n",
-        binding_ordinal);
+  if (iree_status_is_ok(status)) {
+    bool contents_match = false;
+    iree_host_size_t mismatch_index = 0;
+    const iree_hal_element_type_t element_type =
+        expected->buffer_view != NULL
+            ? iree_hal_buffer_view_element_type(expected->buffer_view)
+            : IREE_HAL_ELEMENT_TYPE_NONE;
+    const bool approximate =
+        tolerance != NULL && (tolerance->atol != 0.0 || tolerance->rtol != 0.0);
+    const iree_host_size_t element_size =
+        element_type != IREE_HAL_ELEMENT_TYPE_NONE
+            ? iree_hal_element_dense_byte_count(element_type)
+            : 0;
+    const bool typed_approximate = approximate && element_size != 0 &&
+                                   expected->byte_length % element_size == 0;
+    if (typed_approximate) {
+      const iree_hal_buffer_equality_t equality = {
+          .mode = IREE_HAL_BUFFER_EQUALITY_APPROXIMATE,
+          .f16_atol = (float)tolerance->atol,
+          .f32_atol = (float)tolerance->atol,
+          .f64_atol = tolerance->atol,
+          .bf16_atol = (float)tolerance->atol,
+          .rtol = tolerance->rtol,
+      };
+      const iree_host_size_t element_count =
+          expected->byte_length / element_size;
+      contents_match = iree_hal_compare_buffer_elements_elementwise(
+          equality, element_type, element_count,
+          iree_make_const_byte_span(expected_mapping.contents.data,
+                                    expected_mapping.contents.data_length),
+          iree_make_const_byte_span(actual_mapping.contents.data,
+                                    actual_mapping.contents.data_length),
+          &mismatch_index);
+    } else {
+      contents_match =
+          memcmp(expected_mapping.contents.data, actual_mapping.contents.data,
+                 expected->byte_length) == 0;
+    }
+    if (!contents_match) {
+      *inout_did_match = false;
+      if (typed_approximate) {
+        status = iree_string_builder_append_format(
+            builder,
+            "[FAILED] binding[%" PRIhsz "]: contents differ at element %" PRIhsz
+            " (atol=%.17g, rtol=%.17g).\n",
+            binding_ordinal, mismatch_index, tolerance->atol, tolerance->rtol);
+      } else {
+        status = iree_string_builder_append_format(
+            builder, "[FAILED] binding[%" PRIhsz "]: contents differ.\n",
+            binding_ordinal);
+      }
+    }
   }
   if (actual_mapping_active) {
     status =
@@ -761,9 +808,13 @@ static iree_status_t loom_run_hal_process_invocation_bindings(
   iree_status_t status = iree_ok_status();
   for (iree_host_size_t i = 0;
        iree_status_is_ok(status) && i < plan->expected_bindings.count; ++i) {
+    const loom_run_hal_binding_tolerance_t* tolerance =
+        i < plan->expected_binding_tolerance_count
+            ? &plan->expected_binding_tolerances[i]
+            : NULL;
     status = loom_run_hal_compare_binding_bytes(
-        i, &plan->expected_bindings.values[i], &binding_list->values[i],
-        &did_match, &result->output);
+        i, &plan->expected_bindings.values[i], tolerance,
+        &binding_list->values[i], &did_match, &result->output);
   }
   if (did_match) {
     status = iree_string_builder_append_cstring(
@@ -795,6 +846,14 @@ static iree_status_t loom_run_hal_invocation_plan_validate(
                             " must match input binding count %" PRIhsz,
                             plan->expected_bindings.count,
                             plan->bindings.count);
+  }
+  if (plan->expected_binding_tolerance_count != 0 &&
+      plan->expected_binding_tolerance_count != plan->expected_bindings.count) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "expected HAL binding tolerance count %" PRIhsz
+                            " must match expected binding count %" PRIhsz,
+                            plan->expected_binding_tolerance_count,
+                            plan->expected_bindings.count);
   }
   return iree_ok_status();
 }
@@ -1116,6 +1175,7 @@ iree_status_t loom_run_hal_invocation_plan_prepare_from_specs(
     const loom_run_hal_invocation_options_t* options,
     const loom_run_hal_binding_specs_t* bindings,
     const loom_run_hal_binding_specs_t* expected_bindings,
+    const loom_run_hal_binding_tolerances_t* expected_binding_tolerances,
     iree_host_size_t max_output_element_count, iree_allocator_t allocator,
     loom_run_hal_invocation_plan_t* out_plan) {
   loom_run_hal_invocation_plan_initialize(out_plan);
@@ -1135,6 +1195,15 @@ iree_status_t loom_run_hal_invocation_plan_prepare_from_specs(
                             "expected HAL binding count %" PRIhsz
                             " must match input binding count %" PRIhsz,
                             expected_bindings->count, bindings->count);
+  }
+  if (expected_binding_tolerances != NULL &&
+      expected_binding_tolerances->count != 0 &&
+      expected_binding_tolerances->count != expected_bindings->count) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "expected HAL binding tolerance count %" PRIhsz
+                            " must match expected binding count %" PRIhsz,
+                            expected_binding_tolerances->count,
+                            expected_bindings->count);
   }
   if (runtime->device == NULL) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
@@ -1157,6 +1226,15 @@ iree_status_t loom_run_hal_invocation_plan_prepare_from_specs(
   if (iree_status_is_ok(status)) {
     out_plan->options = *options;
     out_plan->has_expected_bindings = expected_bindings->count != 0;
+    if (expected_binding_tolerances != NULL &&
+        expected_binding_tolerances->count != 0) {
+      memcpy(out_plan->expected_binding_tolerances,
+             expected_binding_tolerances->values,
+             expected_binding_tolerances->count *
+                 sizeof(out_plan->expected_binding_tolerances[0]));
+      out_plan->expected_binding_tolerance_count =
+          expected_binding_tolerances->count;
+    }
     out_plan->max_output_element_count = max_output_element_count;
   } else {
     loom_run_hal_invocation_plan_deinitialize(out_plan);
@@ -1168,6 +1246,7 @@ iree_status_t loom_run_hal_invocation_plan_prepare_from_lists(
     const loom_run_hal_invocation_options_t* options,
     const loom_run_hal_binding_list_t* bindings,
     const loom_run_hal_binding_list_t* expected_bindings,
+    const loom_run_hal_binding_tolerances_t* expected_binding_tolerances,
     iree_host_size_t max_output_element_count, iree_allocator_t allocator,
     loom_run_hal_invocation_plan_t* out_plan) {
   loom_run_hal_invocation_plan_initialize(out_plan);
@@ -1179,6 +1258,15 @@ iree_status_t loom_run_hal_invocation_plan_prepare_from_lists(
   if (iree_status_is_ok(status) && expected_bindings != NULL) {
     status = loom_run_hal_binding_list_clone(expected_bindings, allocator,
                                              &out_plan->expected_bindings);
+  }
+  if (iree_status_is_ok(status) && expected_binding_tolerances != NULL &&
+      expected_binding_tolerances->count != 0) {
+    memcpy(out_plan->expected_binding_tolerances,
+           expected_binding_tolerances->values,
+           expected_binding_tolerances->count *
+               sizeof(out_plan->expected_binding_tolerances[0]));
+    out_plan->expected_binding_tolerance_count =
+        expected_binding_tolerances->count;
   }
   if (iree_status_is_ok(status)) {
     status = loom_run_hal_invocation_plan_validate(out_plan);
@@ -1292,8 +1380,8 @@ iree_status_t loom_run_hal_invocation_run(
   loom_run_hal_invocation_plan_t plan = {0};
   iree_status_t status = loom_run_hal_invocation_plan_prepare_from_specs(
       request->runtime, &request->options, &request->bindings,
-      &request->expected_bindings, request->max_output_element_count, allocator,
-      &plan);
+      &request->expected_bindings, &request->expected_binding_tolerances,
+      request->max_output_element_count, allocator, &plan);
   if (iree_status_is_ok(status)) {
     status = loom_run_hal_invocation_run_plan(
         request->runtime, request->artifact, &plan, allocator, result);

@@ -74,6 +74,7 @@ loom_cc_library(
         "//loom/src/loom/target:types",
         "//runtime/src/iree/base",
         "//runtime/src/iree/hal",
+        "//runtime/src/iree/tooling:buffer_view_matchers",
         "//runtime/src/iree/tooling:value_io",
     ],
 )
