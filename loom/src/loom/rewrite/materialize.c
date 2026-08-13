@@ -184,9 +184,21 @@ static iree_status_t loom_ir_clone_op_attrs(loom_ir_remap_t* remap,
                                             const loom_op_t* source_op,
                                             loom_attribute_t* target_attrs) {
   const loom_attribute_t* source_attrs = loom_op_const_attrs(source_op);
+  const loom_op_vtable_t* vtable =
+      loom_op_vtable(remap->source_module, source_op);
   for (uint8_t i = 0; i < source_op->attribute_count; ++i) {
-    IREE_RETURN_IF_ERROR(
-        loom_ir_remap_attribute(remap, source_attrs[i], &target_attrs[i]));
+    iree_status_t status =
+        loom_ir_remap_attribute(remap, source_attrs[i], &target_attrs[i]);
+    if (!iree_status_is_ok(status)) {
+      iree_string_view_t attr_name = IREE_SV("<unknown>");
+      if (vtable != NULL && vtable->attr_descriptors != NULL &&
+          i < vtable->attribute_count) {
+        attr_name = loom_bstring_view(vtable->attr_descriptors[i].name);
+      }
+      return iree_status_annotate_f(status,
+                                    "while remapping attr %" PRIu8 " '%.*s'", i,
+                                    (int)attr_name.size, attr_name.data);
+    }
   }
   return iree_ok_status();
 }
@@ -274,8 +286,14 @@ iree_status_t loom_ir_clone_op(loom_builder_t* builder,
     IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
         remap->arena, source_op->operand_count, sizeof(loom_value_id_t),
         (void**)&target_operands));
-    IREE_RETURN_IF_ERROR(
-        loom_ir_clone_op_operands(remap, source_op, target_operands));
+    iree_status_t status =
+        loom_ir_clone_op_operands(remap, source_op, target_operands);
+    if (!iree_status_is_ok(status)) {
+      iree_string_view_t op_name = loom_op_vtable_name(source_vtable);
+      return iree_status_annotate_f(status,
+                                    "while cloning operands for op '%.*s'",
+                                    (int)op_name.size, op_name.data);
+    }
   }
 
   loom_block_t** target_successors = NULL;
@@ -315,8 +333,14 @@ iree_status_t loom_ir_clone_op(loom_builder_t* builder,
         (void**)&target_result_types));
     IREE_RETURN_IF_ERROR(
         loom_ir_clone_op_results(remap, source_op, target_results));
-    IREE_RETURN_IF_ERROR(loom_ir_clone_op_result_types(
-        remap, source_op, target_results, target_result_types));
+    iree_status_t status = loom_ir_clone_op_result_types(
+        remap, source_op, target_results, target_result_types);
+    if (!iree_status_is_ok(status)) {
+      iree_string_view_t op_name = loom_op_vtable_name(source_vtable);
+      return iree_status_annotate_f(status,
+                                    "while cloning result types for op '%.*s'",
+                                    (int)op_name.size, op_name.data);
+    }
   }
 
   loom_attribute_t* target_attrs = NULL;
@@ -324,8 +348,14 @@ iree_status_t loom_ir_clone_op(loom_builder_t* builder,
     IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
         remap->arena, source_op->attribute_count, sizeof(loom_attribute_t),
         (void**)&target_attrs));
-    IREE_RETURN_IF_ERROR(
-        loom_ir_clone_op_attrs(remap, source_op, target_attrs));
+    iree_status_t status =
+        loom_ir_clone_op_attrs(remap, source_op, target_attrs);
+    if (!iree_status_is_ok(status)) {
+      iree_string_view_t op_name = loom_op_vtable_name(source_vtable);
+      return iree_status_annotate_f(status,
+                                    "while cloning attributes for op '%.*s'",
+                                    (int)op_name.size, op_name.data);
+    }
   }
 
   loom_op_t* target_op = NULL;

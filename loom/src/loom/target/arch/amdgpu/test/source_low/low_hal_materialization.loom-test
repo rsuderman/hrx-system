@@ -185,6 +185,24 @@ low.kernel.def target<amdgpu.rdna3.core>(@target) abi_layout({constant_count = 3
 // ====
 
 amdgpu.target<gfx1100> @target
+low.kernel.def target<amdgpu.rdna3.core>(@target) workgroup_size(64, 1, 1) @direct_predicate(%token_count: reg<amdgpu.sgpr>) where [range(%token_count, 1, 2048)] {
+  %sum = low.op<amdgpu.s_add_u32>(%token_count, %token_count) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr>
+  low.return
+}
+
+// ----
+amdgpu.target<gfx1100> @target
+
+low.kernel.def target<amdgpu.rdna3.core>(@target) abi_layout({constant_count = 1, direct_arg_count = 1, direct_arg_names = {arg0 = "token_count"}, direct_arg_offsets = [0], direct_arg_parameter_indices = [0], direct_arg_sizes = [4], parameter_count = 1, resource_count = 0, resource_offsets = [], resource_parameter_indices = [], uses_kernarg_segment_ptr = true}) workgroup_size(64, 1, 1) @direct_predicate() {
+  %kernarg = low.live_in<amdgpu.kernarg_segment_ptr> : reg<amdgpu.sgpr x2>
+  %token_count = low.op<amdgpu.s_load_dword_offset_only>(%kernarg) {offset = 0} : (reg<amdgpu.sgpr x2>) -> reg<amdgpu.sgpr>
+  %sum = low.op<amdgpu.s_add_u32>(%token_count, %token_count) : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr>
+  low.return
+}
+
+// ====
+
+amdgpu.target<gfx1100> @target
 low.kernel.def target<amdgpu.rdna3.core>(@target) workgroup_size(64, 1, 1) @binding_pair() {
   %a = low.resource<hal_binding> {index = 0, source_type = hal.buffer, extent = 16} : reg<amdgpu.sgpr x2>
   %b = low.resource<hal_binding> {index = 1, source_type = hal.buffer, extent = 16} : reg<amdgpu.sgpr x2>

@@ -754,6 +754,16 @@ static iree_status_t loom_amdgpu_hal_binding_materialize_direct_args(
                                                direct_arg->argument_index));
     rewriter->flags |= LOOM_REWRITER_FLAG_CHANGED;
   }
+
+  // Function metadata predicates are only valid for signature SSA values. Once
+  // direct entry arguments are lowered to body-local kernarg loads there are no
+  // remaining signature values for these predicates to describe.
+  if (loom_low_kernel_def_isa(function_op) &&
+      !loom_attr_is_absent(loom_low_kernel_def_predicates(function_op))) {
+    IREE_RETURN_IF_ERROR(loom_rewriter_set_attr(
+        rewriter, function_op, loom_low_kernel_def_predicates_ATTR_INDEX,
+        loom_attr_absent()));
+  }
   return iree_ok_status();
 }
 
