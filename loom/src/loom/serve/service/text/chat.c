@@ -1235,7 +1235,9 @@ static iree_status_t loom_serve_text_chat_request_render(
       {"stream_options",
        LOOM_SERVE_TEXT_CHAT_OBJECT | LOOM_SERVE_TEXT_CHAT_NULL},
       {"store", LOOM_SERVE_TEXT_CHAT_BOOL},
-      {"media_io_kwargs", LOOM_SERVE_TEXT_CHAT_OBJECT}};
+      {"media_io_kwargs", LOOM_SERVE_TEXT_CHAT_OBJECT},
+      {"stop", LOOM_SERVE_TEXT_CHAT_STRING | LOOM_SERVE_TEXT_CHAT_ARRAY |
+                   LOOM_SERVE_TEXT_CHAT_NULL}};
   // Only native transport and resource controls are decoded here. Source
   // receives the complete request and owns its model-specific options.
   IREE_RETURN_IF_ERROR(loom_serve_text_chat_fields_read(
@@ -1243,6 +1245,9 @@ static iree_status_t loom_serve_text_chat_request_render(
       LOOM_SERVE_TEXT_CHAT_FIELDS_IGNORE_UNKNOWN));
   IREE_RETURN_IF_ERROR(loom_serve_text_chat_required(&fields[1]));
   IREE_RETURN_IF_ERROR(loom_serve_text_chat_required(&fields[0]));
+  IREE_RETURN_IF_ERROR(loom_serve_text_stop_allocate(
+      fields[9].type, fields[9].value, history->chat->host_allocator,
+      &history->chat->stop));
   IREE_RETURN_IF_ERROR(loom_serve_text_chat_video_options_read(
       fields[8].value, history->chat->policy->images.maximum_count,
       &history->video));
@@ -1401,6 +1406,7 @@ iree_status_t loom_serve_text_chat_initialize(
 }
 
 void loom_serve_text_chat_deinitialize(loom_serve_text_chat_t* chat) {
+  iree_allocator_free(chat->host_allocator, chat->stop);
   iree_string_builder_deinitialize(&chat->projections.metadata);
   iree_allocator_free(chat->host_allocator, chat->images.values);
   iree_allocator_free(chat->host_allocator, chat->projections.values);

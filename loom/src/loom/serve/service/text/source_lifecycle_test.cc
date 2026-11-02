@@ -184,6 +184,81 @@ TEST_F(FailedTextDiagnosticsTest, ModelFailureReachesActiveQueuedAndControl) {
   iree_status_free(status);
 }
 
+TEST_F(SourceTextServiceTest, CustomStopsOmitCrossTokenMatchesInBothModes) {
+  Start();
+  const auto generated = Oracle::Complete("abxa", 8);
+  ASSERT_GE(generated.size(), 4u);
+  const auto delimiter = generated.substr(1, 3);
+  const auto expected = generated.substr(0, generated.find(delimiter));
+  for (const bool streaming : {true, false}) {
+    auto body = Request(Message("user", "abxa"), 8);
+    body.insert(body.size() - 1, ",\"stop\":[\"" + delimiter + "\",\"never\"]");
+    if (!streaming) {
+      body.replace(body.find("\"stream\":true"), 13, "\"stream\":false");
+      const std::string options = R"("stream_options":{"include_usage":true})";
+      body.replace(body.find(options), options.size(),
+                   R"("stream_options":null)");
+    }
+    const auto response = Read(Send(body));
+    ASSERT_EQ(response.find("HTTP/1.1 200"), 0u) << response;
+    EXPECT_NE(response.find(R"("finish_reason":"stop")"), std::string::npos)
+        << response;
+    if (streaming) {
+      EXPECT_EQ(Content(response), expected);
+    } else {
+      EXPECT_NE(response.find("\"content\":\"" + expected + "\""),
+                std::string::npos)
+          << response;
+      EXPECT_EQ(response.find("data: [DONE]"), std::string::npos);
+    }
+  }
+}
+
+TEST_F(SourceTextServiceTest, UnmatchedStopPrefixFlushesAtTokenLimit) {
+  Start();
+  const auto expected = Oracle::Complete("abxa", 3);
+  ASSERT_EQ(expected.size(), 3u);
+  auto body = Request(Message("user", "abxa"), 3);
+  body.insert(body.size() - 1, ",\"stop\":\"" + expected + "z\"");
+  const auto response = Read(Send(body));
+  EXPECT_EQ(Content(response), expected);
+  EXPECT_NE(response.find(R"("finish_reason":"length")"), std::string::npos);
+}
+
+TEST_F(SourceTextServiceTest, StoppedSessionReplaysOnlyVisibleConversation) {
+  Start();
+  const auto generated = Oracle::Complete("abxa", 8);
+  ASSERT_GE(generated.size(), 4u);
+  const auto delimiter = generated.substr(2, 2);
+  const auto visible = generated.substr(0, generated.find(delimiter));
+  auto body = Request(Message("user", "abxa"), 8);
+  body.insert(body.size() - 1, ",\"stop\":\"" + delimiter + "\"");
+  EXPECT_EQ(Content(Read(Send(body, "X-Loom-Session: stopped\r\n"))), visible);
+  const auto history = Message("user", "abxa") + "," +
+                       Message("assistant", visible) + "," +
+                       Message("user", "b");
+  const auto continued =
+      Read(Send(Request(history, 3), "X-Loom-Session: stopped\r\n"));
+  const auto replay = Read(Send(Request(history, 3)));
+  EXPECT_EQ(Content(continued), Oracle::Complete("abxa" + visible + "#b", 3));
+  EXPECT_EQ(Content(continued), Content(replay));
+}
+
+TEST_F(SourceTextServiceTest, MalformedStopsRejectBeforeStreamingHeaders) {
+  Start();
+  for (const auto& option :
+       {std::string(R"("stop":[])"), std::string(R"("stop":"")"),
+        std::string(R"("stop":[null])"),
+        std::string(R"("stop":"a","stop":"b")"),
+        "\"stop\":\"" + std::string(257, 'a') + "\""}) {
+    auto body = Request(Message("user", "abxa"));
+    body.insert(body.size() - 1, "," + option);
+    const auto response = Read(Send(body));
+    EXPECT_EQ(response.find("HTTP/1.1 400"), 0u) << response;
+    EXPECT_EQ(response.find("text/event-stream"), std::string::npos);
+  }
+}
+
 TEST_F(SourceTextServiceTest, FirstOutputExcludesFramingAndEmptyCompletions) {
   for (const bool streaming : {false, true}) {
     SCOPED_TRACE(streaming ? "streaming" : "nonstreaming");
@@ -286,7 +361,8 @@ TEST_F(SourceTextServiceTest, DiscoveryReportsConfiguredSessionCapacity) {
   }
 }
 
-TEST_F(SourceTextServiceTest, NonstreamingDisconnectRetiresAnAcceptedEpoch) {
+TEST_F(SourceTextServiceTest,
+       NonstreamingStopDisconnectRetiresAnAcceptedEpoch) {
   const auto options = ServiceOptions();
   loom_serve_text_service_t* value = nullptr;
   IREE_ASSERT_OK(loom_serve_text_service_allocate(model_, &options, nullptr,
@@ -299,7 +375,7 @@ TEST_F(SourceTextServiceTest, NonstreamingDisconnectRetiresAnAcceptedEpoch) {
   const auto interface = loom_serve_text_service_interface(value);
   Observe(interface);
   const std::string request =
-      R"({"model":"fixture-text","messages":[{"role":"user","content":"abxa"}],"max_tokens":2})";
+      R"({"model":"fixture-text","messages":[{"role":"user","content":"abxa"}],"max_tokens":2,"stop":"bxx"})";
   const int client = Send(request);
   loom_serve_http_connection_t* connection = nullptr;
   ASSERT_NO_FATAL_FAILURE(Accept(client, interface, &connection));

@@ -12,6 +12,8 @@ SOURCE_FILES = [
     "model.json",
     "prepare.loom",
     "storage.loom",
+    "stop_control.loom",
+    "stop_tokenizer.json",
     "tokenizer.json",
     "weights.loom",
 ]

@@ -247,6 +247,29 @@ required stored tokens, and capacity; the last selected output token does not
 need another stored position. A source input check may reject earlier, before
 the full input count is available.
 
+Use `stop` to finish at a textual delimiter, for example `"stop":["END","\nUser:"]`.
+It accepts one nonempty string or an array of one to four strings, each at most
+256 UTF-8 bytes after JSON unescaping. Omitted or null `stop` disables matching.
+These are Loom resource limits for short delimiters. Empty strings, an empty
+array, wrongly typed entries, and longer strings reject before successful
+output headers.
+
+Matching is exact and spans token and streaming-chunk boundaries. The first
+completed delimiter ends generation with `finish_reason:"stop"`; the delimiter
+and subsequent text are omitted. An unmatched partial delimiter is released at
+natural completion. If one delimiter prefixes another, the shorter delimiter
+stops generation as soon as it completes. Matching searches decoded generated
+text, including reasoning and tool text, before the model classifies output;
+it never searches the prompt. Special token IDs omitted by the tokenizer are
+not searchable through `stop`.
+
+A textual stop can interrupt reasoning or an unfinished tool call. Incomplete
+calls are omitted according to the model's truncation policy. Already committed
+speculative suffix tokens remain included in usage even when their text is
+hidden by a stop. The stopped turn cannot retain its final device state or be
+pinned as a checkpoint; a following full-history request replays safely, while
+independent known-input prefix caches remain available.
+
 `temperature`, `top_p`, `top_k` and `seed` are numeric request fields interpreted
 by the model's source policy. Omission uses source-defined deployment defaults;
 unsupported values reject before admission. The server carries the validated

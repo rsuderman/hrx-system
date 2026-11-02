@@ -50,6 +50,17 @@ class RequestTest(unittest.TestCase):
             }
         )
 
+    def test_common_stop_validation(self):
+        for stop in (None, "END", ["END", "\nUser:"], "x" * 256, "é" * 128):
+            with self.subTest(stop=stop):
+                result = self.execute(self.request(stop=stop))
+                self.assertEqual(result.returncode, 0, result.stderr)
+        for stop in ("", [], [None], ["a"] * 5, "x" * 257, "é" * 129):
+            with self.subTest(stop=stop):
+                result = self.execute(self.request(stop=stop))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("stop", result.stderr)
+
     def test_prompt_completion_and_assistant_delimiter(self):
         result = self.execute(self.request(), "bx")
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -176,11 +176,75 @@ static iree_status_t loom_serve_text_emit_output(
 
 static iree_status_t loom_serve_text_append_response(
     loom_serve_text_session_t* session, iree_string_view_t text) {
-  if (text.size > 1024 * 1024 - iree_string_builder_size(&session->response)) {
+  if (session->request.completion_cause ==
+      LOOM_SERVE_TEXT_COMPLETION_MATCHED_STOP) {
+    return iree_ok_status();
+  }
+  // Withheld prefixes count against the same response budget as published text.
+  if (text.size > 1024 * 1024 - session->request.decoded_bytes) {
     return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
                             "generated response exceeds 1 MiB text limit");
   }
-  return iree_string_builder_append_string(&session->response, text);
+  session->request.decoded_bytes += text.size;
+  IREE_RETURN_IF_ERROR(loom_serve_text_stop_feed(session->request.chat.stop,
+                                                 text, &session->response));
+  if (session->request.chat.stop && session->request.chat.stop->matched) {
+    session->request.completion_cause = LOOM_SERVE_TEXT_COMPLETION_MATCHED_STOP;
+  }
+  return iree_ok_status();
+}
+
+// One logical finalization phase may return several valid prefixes. Capacity
+// exhaustion preserves decoder state and must not lose bytes or flush a held
+// unmatched stop prefix before the actual end. After a match, append_response
+// discards every later fragment while decoder state still drains normally.
+static iree_status_t loom_serve_text_finalize_decoder(
+    loom_serve_text_session_t* session) {
+  char local_text[8192];
+  char* text = local_text;
+  iree_host_size_t capacity = sizeof(local_text);
+  iree_status_t status = iree_ok_status();
+  while (true) {
+    iree_host_size_t length = 0;
+    status = iree_tokenizer_decode_state_finalize(
+        session->decoder, iree_make_mutable_string_view(text, capacity),
+        &length);
+    const bool exhausted = iree_status_is_resource_exhausted(status);
+    if (!exhausted && !iree_status_is_ok(status)) {
+      break;
+    }
+    iree_status_ignore(status);
+    status = loom_serve_text_append_response(
+        session, iree_make_string_view(text, length));
+    if (!iree_status_is_ok(status) || !exhausted) {
+      break;
+    }
+    if (!length) {
+      if (capacity == 1024 * 1024) {
+        status = iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                                  "decoder finalization exceeds text capacity");
+        break;
+      }
+      const iree_host_size_t next_capacity = capacity * 2;
+      char* larger = NULL;
+      status = iree_allocator_malloc(session->host_allocator, next_capacity,
+                                     (void**)&larger);
+      if (!iree_status_is_ok(status)) {
+        break;
+      }
+      if (text != local_text) {
+        iree_allocator_free(session->host_allocator, text);
+      }
+      text = larger;
+      capacity = next_capacity;
+    }
+  }
+  if (text != local_text) {
+    iree_allocator_free(session->host_allocator, text);
+  }
+  IREE_RETURN_IF_ERROR(status);
+  return loom_serve_text_stop_flush(session->request.chat.stop,
+                                    &session->response);
 }
 
 static iree_status_t loom_serve_text_complete(
@@ -189,25 +253,26 @@ static iree_status_t loom_serve_text_complete(
     iree_string_builder_t* scratch, loom_serve_text_tool_calls_t* tool_calls,
     loom_serve_text_chat_scratch_t* completion_scratch,
     iree_allocator_t scratch_allocator) {
-  char text[8192];
-  iree_host_size_t length = 0;
-  IREE_RETURN_IF_ERROR(iree_tokenizer_decode_state_finalize(
-      session->decoder, iree_make_mutable_string_view(text, sizeof(text)),
-      &length));
-  IREE_RETURN_IF_ERROR(loom_serve_text_append_response(
-      session, iree_make_string_view(text, length)));
+  IREE_RETURN_IF_ERROR(loom_serve_text_finalize_decoder(session));
   if (iree_any_bit_set(response->flags, LOOM_SERVE_TEXT_CHAT_FLAG_STREAM)) {
     IREE_RETURN_IF_ERROR(loom_serve_text_emit_output(
         session, response, LOOM_SERVE_TEXT_CHAT_OUTPUT_COMPLETE, scratch,
         scratch_allocator));
   }
-  const bool truncated = !loom_serve_text_row_is_eos(session->row);
+  const bool matched_stop = session->request.completion_cause ==
+                            LOOM_SERVE_TEXT_COMPLETION_MATCHED_STOP;
+  const bool truncated =
+      session->request.completion_cause != LOOM_SERVE_TEXT_COMPLETION_EOS;
   IREE_RETURN_IF_ERROR(loom_serve_text_chat_complete(
       &session->request.chat, iree_string_builder_view(&session->response),
       truncated, session->lifetime.serial, tool_calls, completion_scratch,
       scratch_allocator, &session->completion));
+  if (matched_stop) {
+    session->completion.reusable = false;
+  }
   const iree_host_size_t tool_count = tool_calls->count;
-  session->request.finish_reason = truncated    ? "length"
+  session->request.finish_reason = matched_stop ? "stop"
+                                   : truncated  ? "length"
                                    : tool_count ? "tool_calls"
                                                 : "stop";
   const iree_string_view_t finish_reason =
@@ -239,10 +304,17 @@ static iree_status_t loom_serve_text_session_decode_tokens(
     session->request.first_token_time = iree_time_now();
   }
   iree_status_t status = iree_ok_status();
-  for (iree_host_size_t i = 0; i < count && iree_status_is_ok(status); ++i) {
-    ++session->request.output_count;
+  // Feedback has already committed the whole batch, even if a host stop cuts
+  // its visible prefix. Rejected draft proposals are absent from this count.
+  session->request.output_count += count;
+  for (iree_host_size_t i = 0; i < count && iree_status_is_ok(status) &&
+                               session->request.completion_cause !=
+                                   LOOM_SERVE_TEXT_COMPLETION_MATCHED_STOP;
+       ++i) {
     iree_host_size_t consumed = 0;
-    while (!consumed && iree_status_is_ok(status)) {
+    while (!consumed && iree_status_is_ok(status) &&
+           session->request.completion_cause !=
+               LOOM_SERVE_TEXT_COMPLETION_MATCHED_STOP) {
       char text[8192];
       iree_host_size_t length = 0;
       status = iree_tokenizer_decode_state_feed(
@@ -262,10 +334,16 @@ static iree_status_t loom_serve_text_session_decode_tokens(
   if (iree_status_is_ok(status)) {
     const loom_serve_text_chat_response_t response =
         loom_serve_text_response_metadata(session, model_name);
-    const bool complete =
-        loom_serve_text_row_is_eos(session->row) ||
-        session->request.output_count == session->request.chat.max_tokens;
-    if (complete) {
+    if (session->request.completion_cause == LOOM_SERVE_TEXT_COMPLETION_NONE) {
+      if (loom_serve_text_row_is_eos(session->row)) {
+        session->request.completion_cause = LOOM_SERVE_TEXT_COMPLETION_EOS;
+      } else if (session->request.output_count >=
+                 session->request.chat.max_tokens) {
+        session->request.completion_cause =
+            LOOM_SERVE_TEXT_COMPLETION_TOKEN_LIMIT;
+      }
+    }
+    if (session->request.completion_cause != LOOM_SERVE_TEXT_COMPLETION_NONE) {
       status = loom_serve_text_complete(session, &response, scratch, tool_calls,
                                         completion_scratch, scratch_allocator);
     } else if (iree_any_bit_set(response.flags,

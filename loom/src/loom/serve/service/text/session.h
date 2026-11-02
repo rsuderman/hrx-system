@@ -32,6 +32,15 @@ typedef enum loom_serve_text_request_phase_e {
   LOOM_SERVE_TEXT_REQUEST_FINISHING,
 } loom_serve_text_request_phase_t;
 
+// Host termination is independent of device row EOS: custom textual stopping
+// can cut an already-committed feedback batch without rewriting its progress.
+typedef enum loom_serve_text_completion_cause_e {
+  LOOM_SERVE_TEXT_COMPLETION_NONE,
+  LOOM_SERVE_TEXT_COMPLETION_EOS,
+  LOOM_SERVE_TEXT_COMPLETION_TOKEN_LIMIT,
+  LOOM_SERVE_TEXT_COMPLETION_MATCHED_STOP,
+} loom_serve_text_completion_cause_t;
+
 // Logical identity and accounting owned by the serialized model service. This
 // value contains no row, decoder, request or device borrow. Moving it transfers
 // one lifetime; row reuse alone does not imply a new session lifetime.
@@ -96,6 +105,10 @@ typedef struct loom_serve_text_session_t {
     iree_host_size_t input_offset;
     // Retained device tokens preceding this request's appended input.
     iree_host_size_t retained_count;
+    // Decoded byte count including withheld prefixes, independent of output.
+    iree_host_size_t decoded_bytes;
+    // Explicit terminal cause; never manufactures device EOS/progress.
+    loom_serve_text_completion_cause_t completion_cause;
     // Selected output tokens, including EOS.
     iree_host_size_t output_count;
     // Terminal reason: stop, length, tool_calls, or error. NULL until

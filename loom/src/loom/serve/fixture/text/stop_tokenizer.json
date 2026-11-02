@@ -1,0 +1,33 @@
+{
+  "added_tokens": [
+    {
+      "id": 3,
+      "content": "#",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    }
+  ],
+  "decoder": {
+    "type": "ByteFallback"
+  },
+  "model": {
+    "type": "BPE",
+    "vocab": {
+      "a": 0,
+      "b": 1,
+      "x": 2,
+      "#": 3,
+      "<think>reason</think>answer<tool_call>\n<function=read>\n<parameter=path>value</parameter>\n</function>\n</tool_call>EN": 4,
+      "D": 5,
+      "suffix": 6,
+      "REJECT": 7,
+      "safeEN": 8,
+      "safe": 9,
+      "DONE": 10
+    },
+    "merges": []
+  }
+}

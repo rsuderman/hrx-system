@@ -145,6 +145,7 @@ loom_cc_library(
         "input_count_test.cc",
         "sequence_service_test.cc",
         "source_lifecycle_test.cc",
+        "stop_service_test.cc",
     ],
     target_compatible_with = _SOURCE_TEST_COMPATIBILITY,
     visibility = ["//visibility:private"],
@@ -450,6 +451,28 @@ loom_cc_test(
 )
 
 loom_cc_library(
+    name = "stop",
+    srcs = ["stop.c"],
+    hdrs = ["stop.h"],
+    deps = [
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/base/internal:json",
+        "//runtime/src/iree/base/internal:unicode",
+    ],
+)
+
+loom_cc_test(
+    name = "stop_test",
+    srcs = ["stop_test.cc"],
+    deps = [
+        ":stop",
+        "//runtime/src/iree/base/internal:json",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+    ],
+)
+
+loom_cc_library(
     name = "chat",
     srcs = [
         "chat.c",
@@ -463,6 +486,7 @@ loom_cc_library(
     ],
     deps = [
         ":chat_fields",
+        ":stop",
         ":tool_schemas",
         "//loom/src/loom/serve/media:digest",
         "//loom/src/loom/serve/media:image",
@@ -849,11 +873,36 @@ loom_cc_library(
         ":media_projector",
         ":model",
         ":sequence",
+        ":stop",
         "//loom/src/loom/serve/runtime/host:clock",
         "//loom/src/loom/serve/service:inspection",
         "//loom/src/loom/serve/telemetry:record",
         "//runtime/src/iree/base",
         "//runtime/src/iree/tokenizer",
+    ],
+)
+
+loom_cc_test(
+    name = "session_test",
+    srcs = ["session_test.cc"],
+    data = [
+        "//loom/src/loom/serve/fixture/text:stop_control.loom",
+        "//loom/src/loom/serve/fixture/text:tokenizer.json",
+    ],
+    env = {
+        "LOOM_SERVE_TEST_CHAT_TOKENIZER": "$(rootpath //loom/src/loom/serve/fixture/text:tokenizer.json)",
+        "LOOM_SERVE_TEST_STOP_CONTROL": "$(rootpath //loom/src/loom/serve/fixture/text:stop_control.loom)",
+    },
+    deps = [
+        ":chat",
+        ":consumer",
+        ":session",
+        "//loom/src/loom/serve/testing:text_policy",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+        "//runtime/src/iree/tokenizer",
+        "//runtime/src/iree/tokenizer:decoder",
+        "//runtime/src/iree/tokenizer/format/huggingface:tokenizer_json",
     ],
 )
 

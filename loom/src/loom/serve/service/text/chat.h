@@ -12,6 +12,7 @@
 #include "loom/serve/runtime/program/program.h"
 #include "loom/serve/service/reasoning.h"
 #include "loom/serve/service/text/media.h"
+#include "loom/serve/service/text/stop.h"
 #include "loom/serve/service/text/tool_calls.h"
 
 #ifdef __cplusplus
@@ -142,6 +143,8 @@ typedef struct loom_serve_text_chat_t {
   const loom_serve_text_chat_policy_t* policy;
   // Owned source-validated request parameters, copied to model state at bind.
   iree_vm_buffer_t* options;
+  // Optional owned common textual termination policy; moves with the chat.
+  loom_serve_text_stop_t* stop;
   // Source-rendered canonical prompt ending at its generation boundary.
   iree_string_builder_t prompt;
   // Incremental output owned by this request, independent of transport mode.

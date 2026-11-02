@@ -396,6 +396,46 @@ class NativeTextRegistryTest : public RegisteredSourceTextServiceTest {
   iree_status_t read_status_ = iree_ok_status();
 };
 
+TEST_F(NativeTextRegistryTest, CustomStopAgreesWithHttpAndRefusesHistoryPin) {
+  if (FLAG_native_text_model[0]) {
+    GTEST_SKIP() << "Deterministic fixture case";
+  }
+  ASSERT_NO_FATAL_FAILURE(Prepare());
+  const auto generated = Oracle::Complete("abxa", 8);
+  ASSERT_GE(generated.size(), 4u);
+  const auto delimiter = generated.substr(1, 3);
+  auto body = Request(Message("user", "abxa"), 8);
+  body.insert(body.size() - 1, ",\"stop\":\"" + delimiter + "\"");
+  NativeStream stream(nullptr, loom_serve_text_stream_close);
+  IREE_ASSERT_OK(Open(body, "stopped", &stream));
+  ASSERT_NE(stream, nullptr);
+  ASSERT_NO_FATAL_FAILURE(ReadFinal(stream));
+  const auto* result = loom_serve_text_stream_result(stream.get());
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(String(result->content),
+            generated.substr(0, generated.find(delimiter)));
+  EXPECT_EQ(String(result->finish_reason), "stop");
+  EXPECT_EQ(result->response.usage.output_tokens,
+            generated.find(delimiter) + delimiter.size());
+  ASSERT_NO_FATAL_FAILURE(StartHttp(body, "http-stopped"));
+  ASSERT_NO_FATAL_FAILURE(AdvanceRegistryUntil(
+      [&] { return Model()->service.telemetry.counters->completed == 2; }));
+  ASSERT_NO_FATAL_FAILURE(CheckHttp(*result));
+  ASSERT_NO_FATAL_FAILURE(AdvanceRegistryUntil([&] { return Idle(); }));
+  NativeControl pin(nullptr, loom_serve_text_checkpoint_control_close);
+  IREE_ASSERT_OK(OpenCheckpoint(LOOM_SERVE_TEXT_CHECKPOINT_ACTION_PIN,
+                                "stopped-pin", "stopped", &pin));
+  ASSERT_NE(pin, nullptr);
+  ASSERT_NO_FATAL_FAILURE(AdvanceRegistryUntil([&] {
+    return loom_serve_text_checkpoint_control_is_complete(pin.get());
+  }));
+  const auto status = loom_serve_text_checkpoint_control_status(pin.get());
+  EXPECT_TRUE(iree_status_is_not_found(status) ||
+              iree_status_is_failed_precondition(status));
+  iree_status_ignore(status);
+  EXPECT_EQ(loom_serve_text_checkpoint_control_result(pin.get()), nullptr);
+}
+
 TEST_F(NativeTextRegistryTest, StalledNativeAndHttpPeerRetainDetachedResult) {
   NativeStream stream(nullptr, loom_serve_text_stream_close);
   IREE_ASSERT_OK(Open(body_, "native", &stream));
